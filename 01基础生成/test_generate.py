@@ -1,6 +1,8 @@
-"""在 CUDA GPU 上测试生成循环，使用结果可预期的小模型。"""
+"""CUDA 生成测试：小模型验证循环，真实 Qwen 模型验证完整句子。"""
 
+import os
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -81,6 +83,34 @@ class GenerateTests(unittest.TestCase):
             generate(self.model, self.tokenizer, "1", max_new_tokens=-1)
         with self.assertRaises(ValueError):
             generate(self.model, self.tokenizer, "")
+
+
+class QwenSentenceTests(unittest.TestCase):
+    def test_generates_the_sky_is_blue(self):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self.assertTrue(torch.cuda.is_available(), "这条测试需要 CUDA GPU")
+        model_dir = Path(os.environ.get(
+            "TINYINFER_MODEL_DIR", "/root/autodl-tmp/01模型权重/01Qwen2.5-Math-7B"
+        ))
+        self.assertTrue(model_dir.is_dir(), f"请用 TINYINFER_MODEL_DIR 指定本地模型目录：{model_dir}")
+        tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_dir, torch_dtype="auto", local_files_only=True
+        ).to("cuda")
+
+        prompt = (
+            "Copy each sentence exactly.\n"
+            "Input: Birds can fly.\nOutput: Birds can fly.\n"
+            "Input: Fish can swim.\nOutput: Fish can swim.\n"
+            "Input: The sky is blue.\nOutput:"
+        )
+        expected = "The sky is blue."
+        budget = len(tokenizer.encode(" " + expected, add_special_tokens=False))
+        actual = generate(model, tokenizer, prompt, max_new_tokens=budget).strip()
+
+        print(f"\n预期句子：{expected}\n实际生成：{actual}")
+        self.assertEqual(actual, expected)
 
 
 if __name__ == "__main__":
