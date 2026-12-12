@@ -1,0 +1,450 @@
+"""TinyInfer 第八步，在连续批处理中限制每轮 prefill 的 token 数。"""
+
+import argparse
+from collections import OrderedDict, deque
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from hashlib import sha256
+from itertools import count
+from struct import pack
+
+import torch
+from transformers.cache_utils import Cache
+
+
+def prompt_block_keys(ids, block_size):
+    """每个键包含从开头到该块的完整上下文，只索引填满的提示词块。"""
+    parent = b""
+    keys = []
+    for start in range(0, len(ids) - block_size + 1, block_size):
+        chunk = ids[start:start + block_size]
+        parent = sha256(parent + pack(f"<{block_size}I", *chunk)).digest()
+        keys.append(parent)
+    return tuple(keys)
+
+
+class KVBlockPool:
+    """一个物理块编号对应模型所有层的同一段 token。"""
+
+    def __init__(self, model, *, block_size: int, num_blocks: int):
+        if block_size < 1 or num_blocks < 1:
+            raise ValueError("block_size 和 num_blocks 必须为正数")
+        weight = next(model.parameters())
+        if weight.device.type != "cuda":
+            raise ValueError("KV 块池需要 CUDA 上的模型")
+        config = model.config
+        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        self.block_size = block_size
+        self.num_blocks = num_blocks
+        # [模型层, K/V, 物理块编号, 块内位置, KV 头, 头维度]
+        self.storage = weight.new_empty((config.num_hidden_layers, 2, num_blocks, block_size,
+                                         config.num_key_value_heads, head_dim))
+        self._free = list(reversed(range(num_blocks)))
+        self._tables: dict[int, list[int]] = {}
+        self._refs = [0] * num_blocks
+        self._index: dict[bytes, int] = {}
+        self._keys = [None] * num_blocks
+        self._idle = OrderedDict()  # 有前缀索引且引用数为零，最久未用的在前。
+
+    @property
+    def num_free_blocks(self) -> int:
+        """可立即分配的块数，包含可淘汰的闲置缓存。"""
+        return len(self._free) + len(self._idle)
+
+    def blocks_for(self, tokens: int) -> int:
+        return (tokens + self.block_size - 1) // self.block_size
+
+    def block_table(self, request_id: int) -> tuple[int, ...]:
+        return tuple(self._tables.get(request_id, ()))
+
+    def match(self, keys):
+        blocks = []
+        for key in keys:
+            block = self._index.get(key)
+            if block is None:
+                return blocks, key
+            blocks.append(block)
+        return blocks, None
+
+    def in_use(self, block):
+        return self._refs[block] > 0
+
+    def publish(self, span):
+        """只发布本段新算满的提示词块；下一轮才能命中。"""
+        req = span.request
+        stop = min(span.end // self.block_size, len(req.prefix_keys))
+        for index in range(span.cached // self.block_size, stop):
+            key = req.prefix_keys[index]
+            block = self._tables[req.request_id][index]
+            if key not in self._index:
+                self._index[key] = block
+                self._keys[block] = key
+
+    def _allocate(self):
+        if self._free:
+            block = self._free.pop()
+        else:
+            block, _ = self._idle.popitem(last=False)
+            del self._index[self._keys[block]]
+            self._keys[block] = None
+        self._refs[block] = 1
+        return block
+
+    def _trim(self, request_id, keep):
+        table = self._tables.get(request_id)
+        if table is not None:
+            for block in reversed(table[keep:]):
+                self._refs[block] -= 1
+                if self._refs[block] == 0:
+                    if self._keys[block] is None:
+                        self._free.append(block)
+                    else:
+                        self._idle[block] = None
+            del table[keep:]
+            if not table:
+                del self._tables[request_id]
+
+    def release(self, request_id: int):
+        self._trim(request_id, 0)
+
+    @contextmanager
+    def reserve_step(self, lengths: dict[int, int], hits=None):
+        """先固定所有命中块，再分配私有块。失败时撤销本轮引用和分配。"""
+        original = {rid: len(self._tables.get(rid, ())) for rid in lengths}
+        try:
+            for rid, blocks in (hits or {}).items():
+                table = self._tables.setdefault(rid, [])
+                for block in blocks:
+                    self._idle.pop(block, None)
+                    self._refs[block] += 1
+                    table.append(block)
+            for request_id, length in lengths.items():
+                table = self._tables.setdefault(request_id, [])
+                needed = self.blocks_for(length) - len(table)
+                if needed < 0 or length < 1:
+                    raise ValueError("追加 KV 时必须提供正数且不能缩短块表")
+                if needed > self.num_free_blocks:
+                    raise MemoryError("本轮需要的 KV 块数超过可用块数")
+                table.extend(self._allocate() for _ in range(needed))
+            yield
+        except BaseException:
+            for request_id, keep in reversed(original.items()):
+                self._trim(request_id, keep)
+            raise
+
+
+@dataclass
+class Request:
+    request_id: int
+    prompt_ids: list[int]
+    max_new_tokens: int
+    peak_blocks: int
+    prefix_keys: tuple[bytes, ...]
+    output_ids: list[int] = field(default_factory=list)
+    prompt_done: int = 0  # 已提交 KV 的提示词长度
+
+
+@dataclass(frozen=True)
+class TokenSpan:
+    """一次前向中一行的范围。有效 KV 已有 cached 个，本轮结束时共有 end 个。"""
+
+    request: Request
+    cached: int
+    end: int
+
+    @property
+    def start(self):
+        # 提示词完整命中时，重读最后一个 token 得到 logits，保留只读共享 KV。
+        return min(self.cached, self.end - 1)
+
+
+class BatchKVCache(Cache):
+    """仅在一次 forward 期间存在。持久 KV 由 pool 按请求持有。"""
+
+    def __init__(self, pool, spans, prefill, query_width):
+        super().__init__(layers=[])
+        self.pool = pool
+        self.prefill = prefill
+        self.cold = prefill and all(span.cached == 0 for span in spans)
+        self.query_width = query_width
+        device = pool.storage.device
+        lengths = [span.end for span in spans]
+        self.width = max(lengths)
+        left_pads = torch.tensor([self.width - length for length in lengths], device=device)
+        logical = torch.arange(self.width, device=device) - left_pads[:, None]
+        self.mask = logical >= 0
+        self.positions = logical.clamp_min(0)
+
+        # slot = 块表[逻辑位置 // 块大小] * 块大小 + 逻辑位置 % 块大小。
+        tables = [pool.block_table(span.request.request_id) for span in spans]
+        columns = pool.blocks_for(self.width)
+        padded = [table + (0,) * (columns - len(table)) for table in tables]
+        table_tensor = torch.tensor(padded, device=device)
+        physical = table_tensor.gather(1, self.positions // pool.block_size)
+        self.slots = physical * pool.block_size + self.positions % pool.block_size
+        if self.prefill:
+            # 输入只含后缀；已命中的前缀（含完整命中时重算的末 token）不再写入。
+            offsets = torch.tensor([span.cached for span in spans], device=device)[:, None]
+            writable = logical[:, -query_width:] >= offsets
+            self.rows, self.cols = writable.nonzero(as_tuple=True)
+            self.write_slots = self.slots[:, -query_width:][self.rows, self.cols]
+        else:
+            self.write_slots = self.slots[:, -1]
+
+    def get_seq_length(self, layer_idx=0):
+        return self.width - self.query_width
+
+    def get_mask_sizes(self, cache_position, layer_idx):
+        return self.width, 0
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        # 将 [物理块编号, 块内位置] 合为一个槽号。flatten 返回原显存的视图。
+        keys, values = self.pool.storage[layer_idx]
+        keys, values = keys.flatten(0, 1), values.flatten(0, 1)
+        for store, states in ((keys, key_states), (values, value_states)):
+            if self.prefill:
+                new = states.transpose(1, 2)[self.rows, self.cols]
+            else:
+                new = states[:, :, 0, :]
+            store.index_copy_(0, self.write_slots, new)
+
+        if self.cold:
+            return key_states, value_states
+        # Transformers 的注意力接口接受稠密 KV，只在计算当前层时按块表取出。
+        return keys[self.slots].transpose(1, 2), values[self.slots].transpose(1, 2)
+
+
+@torch.inference_mode()
+def forward_batch(model, spans, pool, pad_id, *, prefill):
+    if prefill:
+        pieces = [s.request.prompt_ids[s.start:s.end] for s in spans]
+        width = max(map(len, pieces))
+        inputs = [[pad_id] * (width - len(ids)) + ids for ids in pieces]
+    else:
+        inputs = [[s.request.output_ids[-1]] for s in spans]
+        width = 1
+    cache = BatchKVCache(pool, spans, prefill, width)
+    output = model(
+        input_ids=torch.tensor(inputs, device=pool.storage.device), attention_mask=cache.mask,
+        position_ids=cache.positions[:, -width:], past_key_values=cache, use_cache=True, logits_to_keep=1,
+    )
+    # 中间段只写 KV。只有 decode 行、或本轮完成提示词的行，才预测输出 token。
+    rows = [i for i, s in enumerate(spans) if not prefill or s.end == len(s.request.prompt_ids)]
+    if not rows:
+        return []
+    logits = output.logits[:, -1]
+    if len(rows) < len(spans):
+        logits = logits[rows]
+    tokens = logits.argmax(dim=-1).tolist()
+    return [(spans[i].request, token) for i, token in zip(rows, tokens)]
+
+
+class Scheduler:
+    def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256,
+                 prefix_cache=True, prefill_chunk_size=256):
+        if max_batch_size < 1:
+            raise ValueError("max_batch_size 至少为 1")
+        if prefill_chunk_size < 0:
+            raise ValueError("prefill_chunk_size 必须大于或等于 0，0 表示不分段")
+        self.model = model.eval()
+        self.tokenizer = tokenizer
+        self.pool = KVBlockPool(model, block_size=block_size, num_blocks=num_blocks)
+        self.max_batch_size = max_batch_size
+        self.prefill_chunk_size = prefill_chunk_size
+        self.prefill_rounds = 0
+        self.prefix_cache = prefix_cache
+        self.prefill_tokens = 0
+        self.skipped_prompt_tokens = 0
+        eos = model.generation_config.eos_token_id
+        if eos is None:
+            eos = tokenizer.eos_token_id
+        stops = [eos] if isinstance(eos, int) else (eos or [])
+        self.stop_ids = set(stops)
+        self.pad_id = tokenizer.pad_token_id
+        if self.pad_id is None:
+            self.pad_id = stops[0] if stops else 0
+        self._ids = count()
+        self._waiting: deque[Request] = deque()
+        self._running: list[Request] = []
+
+    def _make_request(self, prompt, max_new_tokens):
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens 必须大于或等于 0")
+        ids = self.tokenizer.encode(prompt) if max_new_tokens else []
+        if max_new_tokens and not ids:
+            raise ValueError("prompt 编码后至少需要一个 token")
+        # 最后一个预测直接返回，无需再次做前向或占用 KV 槽。
+        peak = self.pool.blocks_for(len(ids) + max_new_tokens - 1) if max_new_tokens else 0
+        if peak > self.pool.num_blocks:
+            raise ValueError(f"该请求按输出上限需要 {peak} 个 KV 块，池容量为 {self.pool.num_blocks}")
+        request_id = next(self._ids)
+        keys = prompt_block_keys(ids, self.pool.block_size) if self.prefix_cache else ()
+        return Request(request_id, ids, max_new_tokens, peak, keys)
+
+    def add_request(self, prompt, max_new_tokens=32):
+        req = self._make_request(prompt, max_new_tokens)
+        self._waiting.append(req)
+        return req.request_id
+
+    @property
+    def has_work(self):
+        return bool(self._running or self._waiting)
+
+    def _admit(self, partial):
+        free_rows = self.max_batch_size - len(self._running)
+        if self.prefill_chunk_size:
+            # 每个已接入的 prefill 请求每轮至少获得一个 token。
+            free_rows = min(free_rows, self.prefill_chunk_size - len(partial))
+        # 扣除活跃请求的未来增长额度。同一物理块已被多个请求引用时只占一份容量。
+        budget = self.pool.num_free_blocks - sum(
+            req.peak_blocks - len(self.pool.block_table(req.request_id)) for req in self._running
+        )
+        new, completed = [], {}
+        hits = {}
+        claimed = set()
+        pending_keys = set()
+        for req in partial:
+            index = req.prompt_done // self.pool.block_size
+            if index < len(req.prefix_keys):
+                pending_keys.add(req.prefix_keys[index])
+        for req in self._waiting:
+            if req.max_new_tokens == 0:
+                completed[req.request_id] = ""
+                continue
+            if len(new) == free_rows:
+                break
+            blocks, first_miss = self.pool.match(req.prefix_keys)
+            # 两条冷请求命中同一个待计算前缀时，后到者下轮复用先到者的结果。
+            if first_miss is not None and first_miss in pending_keys:
+                break
+            shared = sum(self.pool.in_use(b) or b in claimed for b in blocks)
+            cost = req.peak_blocks - shared
+            if cost > budget:
+                break
+            new.append(req)
+            hits[req.request_id] = blocks
+            claimed.update(blocks)
+            if first_miss is not None:
+                pending_keys.add(first_miss)
+            budget -= cost
+        return new, hits, completed
+
+    def step(self):
+        """先推进已有 decode，再执行一批有 token 预算的 prefill。"""
+        decode, partial = [], []
+        for req in self._running:
+            if req.prompt_done < len(req.prompt_ids):
+                partial.append(req)
+            else:
+                cached = req.prompt_done + len(req.output_ids) - 1
+                decode.append(TokenSpan(req, cached, cached + 1))
+
+        new, hits, completed = self._admit(partial)
+        admitted_count = len(new) + len(completed)
+        prefilling = partial + new
+        chunks = []
+        if prefilling:
+            # 均分这一轮的 prefill 预算，连同左侧填充也满足 行数 × 输入宽度 <= 预算。
+            per_row = self.prefill_chunk_size // len(prefilling)
+            for req in prefilling:
+                cached = req.prompt_done
+                if req.request_id in hits:
+                    cached = len(hits[req.request_id]) * self.pool.block_size
+                end = len(req.prompt_ids)
+                if self.prefill_chunk_size:
+                    end = min(end, cached + per_row)
+                chunks.append(TokenSpan(req, cached, end))
+
+        lengths = {s.request.request_id: s.end for s in decode + chunks}
+        next_tokens = []
+        with self.pool.reserve_step(lengths, hits):
+            for spans, prefill in ((decode, False), (chunks, True)):
+                if not spans:
+                    continue
+                predictions = forward_batch(self.model, spans, self.pool, self.pad_id, prefill=prefill)
+                for req, token in predictions:
+                    eos = token in self.stop_ids
+                    if eos or len(req.output_ids) + 1 == req.max_new_tokens:
+                        ids = req.output_ids if eos else [*req.output_ids, token]
+                        completed[req.request_id] = self.tokenizer.decode(ids, skip_special_tokens=True)
+                    else:
+                        next_tokens.append((req, token))
+
+        # 全轮成功后才推进游标和发布块；失败重试从原位置重写未提交的 KV。
+        for span in chunks:
+            self.pool.publish(span)
+            if span.request.request_id in hits:
+                self.skipped_prompt_tokens += span.start
+            self.prefill_tokens += span.end - span.start
+            span.request.prompt_done = span.end
+        if chunks:
+            self.prefill_rounds += 1
+        for _ in range(admitted_count):
+            self._waiting.popleft()
+        for request_id in completed:
+            self.pool.release(request_id)
+        for req, token in next_tokens:
+            req.output_ids.append(token)
+        self._running = [req for req in self._running + new if req.request_id not in completed]
+        return completed
+
+    def generate_batch(self, prompts, max_new_tokens=32):
+        """一次性接口；需跨次复用时可以保留此 Scheduler 实例。"""
+        if isinstance(prompts, str):
+            raise TypeError("prompts 应为字符串列表")
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens 必须大于或等于 0")
+        if self.has_work:
+            raise ValueError("有进行中的请求时，请用 add_request 和 step 接收结果")
+        # 全部通过输入和容量检查后统一入队，实例可在无效批次后继续使用。
+        requests = [self._make_request(prompt, max_new_tokens) for prompt in prompts]
+        self._waiting.extend(requests)
+        answers = {}
+        while self.has_work:
+            answers.update(self.step())
+        return [answers[req.request_id] for req in requests]
+
+
+def generate_batch(model, tokenizer, prompts: list[str], max_new_tokens: int = 32,
+                   *, max_batch_size=4, block_size=16, num_blocks=256, prefix_cache=True,
+                   prefill_chunk_size=256) -> list[str]:
+    scheduler = Scheduler(model, tokenizer, max_batch_size, block_size=block_size,
+                          num_blocks=num_blocks, prefix_cache=prefix_cache, prefill_chunk_size=prefill_chunk_size)
+    return scheduler.generate_batch(prompts, max_new_tokens)
+
+
+def generate(model, tokenizer, prompt: str, max_new_tokens: int = 32, *,
+             block_size=16, num_blocks=256, prefix_cache=True, prefill_chunk_size=256) -> str:
+    return generate_batch(model, tokenizer, [prompt], max_new_tokens,
+                          block_size=block_size, num_blocks=num_blocks, prefix_cache=prefix_cache,
+                          prefill_chunk_size=prefill_chunk_size)[0]
+
+
+def main():
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--prompt", action="append", required=True)
+    parser.add_argument("--max-batch-size", type=int, default=4)
+    parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--block-size", type=int, default=16, help="一个物理块可容纳的 token 数")
+    parser.add_argument("--num-blocks", type=int, default=256, help="KV 池中的物理块总数")
+    parser.add_argument("--no-prefix-cache", action="store_true", help="关闭前缀复用以便对比")
+    parser.add_argument("--prefill-chunk-size", type=int, default=256,
+                        help="每轮所有 prefill 行合计的 token 上限，包含填充；0 表示不分段")
+    args = parser.parse_args()
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype="auto").to("cuda")
+    scheduler = Scheduler(model, tokenizer, args.max_batch_size, block_size=args.block_size,
+                          num_blocks=args.num_blocks, prefix_cache=not args.no_prefix_cache,
+                          prefill_chunk_size=args.prefill_chunk_size)
+    answers = scheduler.generate_batch(args.prompt, args.max_new_tokens)
+    for index, (prompt, answer) in enumerate(zip(args.prompt, answers), start=1):
+        print(f"[{index}] {prompt}{answer}")
+    print(f"Prefill 共 {scheduler.prefill_rounds} 轮，实算有效 token {scheduler.prefill_tokens}，"
+          f"复用跳过 {scheduler.skipped_prompt_tokens}")
+
+
+if __name__ == "__main__":
+    main()
